@@ -82,15 +82,16 @@ pub enum Outcome {
 }
 
 /// A command the engine is waiting on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Pending {
     /// A commit; on the ack, merge and send the welcome.
     Commit {
         channel_id: Vec<u8>,
         welcome: Option<Vec<u8>>,
         epoch: u64,
-        /// Whether this commit created the group (drop it on refusal).
-        creating: bool,
+        /// Whether the local group only exists because of this commit
+        /// (`create_group` or external `rejoin`) and must be dropped on refusal.
+        drop_on_refusal: bool,
         /// Leaves to remove in a follow-up commit once this one is acked
         /// (a rejoin's revoked devices, spec section 10).
         remove_after: Vec<Vec<u8>>,
@@ -169,6 +170,20 @@ type StoredSent = (Vec<u8>, Vec<u8>, u64);
 
 fn sent_key(command_id: &[u8]) -> String {
     format!("dm:sent:{}", hex(command_id))
+}
+
+fn pending_key(command_id: &[u8]) -> String {
+    format!("dm:pending:{}", hex(command_id))
+}
+
+fn save_pending(
+    store: &SqliteStore,
+    command_id: &[u8],
+    pending: &Pending,
+) -> Result<(), ClientError> {
+    let encoded = serde_json::to_string(pending).map_err(|e| ClientError::State(e.to_string()))?;
+    store.set_meta(&pending_key(command_id), &encoded)?;
+    Ok(())
 }
 
 /// A sent operation as the store keeps it: the channel, the epoch and the
@@ -622,23 +637,22 @@ impl DmEngine {
             store.set_meta(&joined_key(channel_id), "0")?;
             let commit = group.add(&provider, &self.signer, &packages)?;
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: true,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, pending))
         })?;
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: true,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), commit);
         Ok(vec![
             Outcome::Print(format!(
                 "created group for {} with {} leaves; committing",
@@ -876,22 +890,29 @@ impl DmEngine {
             Notice::Acked { command_id, seq } => {
                 let pending = match self.pending.remove(command_id) {
                     Some(pending) => pending,
-                    // A send from before a restart, resent from the outbox:
+                    // A command from before a restart, resent from the outbox:
                     // the store still knows what it was.
-                    None => match self.stored_sent(command_id)? {
-                        Some((channel_id, op, epoch)) => Pending::Message {
-                            channel_id,
-                            op,
-                            epoch,
+                    None => match self.stored_pending(command_id)? {
+                        Some(pending) => pending,
+                        None => match self.stored_sent(command_id)? {
+                            Some((channel_id, op, epoch)) => Pending::Message {
+                                channel_id,
+                                op,
+                                epoch,
+                            },
+                            None => return Ok(Vec::new()),
                         },
-                        None => return Ok(Vec::new()),
                     },
                 };
                 self.on_ack(command_id, *seq, pending).await
             }
             Notice::Error(error) => {
-                let Some(pending) = self.pending.remove(&error.command_id) else {
-                    return Ok(Vec::new());
+                let pending = match self.pending.remove(&error.command_id) {
+                    Some(pending) => pending,
+                    None => match self.stored_pending(&error.command_id)? {
+                        Some(pending) => pending,
+                        None => return Ok(Vec::new()),
+                    },
                 };
                 let mut out = self.on_refused(pending, error)?;
                 // The missed events may already be in; catching up runs the
@@ -938,7 +959,10 @@ impl DmEngine {
                 self.sent.remove(command_id);
                 Ok(vec![Outcome::Delivered(command_id.to_vec())])
             }
-            Pending::Welcome { channel_id } => Ok(vec![Outcome::GroupReady(channel_id)]),
+            Pending::Welcome { channel_id } => {
+                self.store.set_meta(&pending_key(command_id), "")?;
+                Ok(vec![Outcome::GroupReady(channel_id)])
+            }
             Pending::Commit {
                 channel_id,
                 welcome,
@@ -962,10 +986,18 @@ impl DmEngine {
                                 channel_id: channel_id.clone(),
                                 bytes: command.encode_to_vec(),
                             })?;
+                            save_pending(
+                                store,
+                                &command.command_id,
+                                &Pending::Welcome {
+                                    channel_id: channel_id.clone(),
+                                },
+                            )?;
                             Some(command)
                         }
                         None => None,
                     };
+                    store.set_meta(&pending_key(command_id), "")?;
                     Ok::<_, ClientError>((info, welcome_command))
                 })?;
                 self.api
@@ -1001,11 +1033,12 @@ impl DmEngine {
     ) -> Result<Vec<Outcome>, ClientError> {
         let Pending::Commit {
             channel_id,
-            creating,
+            drop_on_refusal,
             epoch,
             ..
         } = pending
         else {
+            self.store.set_meta(&pending_key(&error.command_id), "")?;
             return Ok(vec![Outcome::Print(format!(
                 "command refused: {} {}",
                 error.code, error.message
@@ -1015,25 +1048,36 @@ impl DmEngine {
             let provider = Provider::new(store);
             if let Some(mut group) = Conversation::load(&provider, &channel_id)? {
                 group.discard_pending(&provider)?;
-                if creating {
+                if drop_on_refusal {
                     group.delete(&provider)?;
                 }
             }
+            store.set_meta(&pending_key(&error.command_id), "")?;
             Ok::<_, ClientError>(())
         })?;
-        if !creating {
+        if !drop_on_refusal {
             let on_epoch = error.details.get("state").is_some_and(|s| s == "epoch");
             self.retry_after_refusal
                 .insert(channel_id, on_epoch.then_some(epoch));
         }
-        Ok(vec![Outcome::Print(if creating {
-            "commit refused: another device created the group first; waiting for its welcome".into()
+        Ok(vec![Outcome::Print(if drop_on_refusal {
+            "commit refused: local group dropped; waiting for the accepted group state".into()
         } else {
             format!(
                 "commit refused ({}); pending commit discarded, retrying after the missed events",
                 error.details.get("state").cloned().unwrap_or_default()
             )
         })])
+    }
+
+    /// A pending commit or welcome the store remembers across a restart.
+    fn stored_pending(&self, command_id: &[u8]) -> Result<Option<Pending>, ClientError> {
+        Ok(self
+            .store
+            .meta_get(&pending_key(command_id))?
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| serde_json::from_str(v).ok()))
     }
 
     /// A sent operation the store remembers, for an ack after a restart:
@@ -1478,7 +1522,7 @@ impl DmEngine {
             ))]);
         }
         let lookup = move |i: &[u8], d: &[u8]| keys.get(&(i.to_vec(), d.to_vec())).cloned();
-        let (command, commit) = self.store.transaction(|store| {
+        let (command, commit, pending) = self.store.transaction(|store| {
             let provider = Provider::new(store);
             let mut group = Conversation::load(&provider, channel_id)?.ok_or(MlsError::NoGroup)?;
             let mut packages = Vec::with_capacity(claimed.len());
@@ -1487,24 +1531,23 @@ impl DmEngine {
             }
             let commit = group.add(&provider, &self.signer, &packages)?;
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: false,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, commit, pending))
         })?;
         let n = claimed.len();
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "adding {n} new device leaf(s); committing epoch {}",
@@ -1526,26 +1569,25 @@ impl DmEngine {
                 return Ok::<_, ClientError>(None);
             };
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: false,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok(Some((command, commit)))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok(Some((command, commit, pending)))
         })?;
-        let Some((command, commit)): Option<(Command, Commit)> = staged else {
+        let Some((command, commit, pending)): Option<(Command, Commit, Pending)> = staged else {
             return Ok(Vec::new());
         };
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "removing revoked leaves {}; committing epoch {}",
@@ -1579,7 +1621,7 @@ impl DmEngine {
             .get(&self.me.identity_id)
             .map(|r| r.revoked.keys().cloned().collect())
             .unwrap_or_default();
-        let (command, commit, stale) = self.store.transaction(|store| {
+        let (command, commit, pending) = self.store.transaction(|store| {
             let provider = Provider::new(store);
             if let Some(old) = Conversation::load(&provider, channel_id)? {
                 old.delete(&provider)?;
@@ -1605,12 +1647,20 @@ impl DmEngine {
                 }
             }
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: None,
+                epoch: commit.epoch,
+                drop_on_refusal: true,
+                remove_after: stale,
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit, stale))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, commit, pending))
         })?;
         // Events before the join are history for this device.
         let head = self
@@ -1619,16 +1669,7 @@ impl DmEngine {
             .last()
             .map_or(0, |e| e.seq);
         self.set_processed(channel_id, head)?;
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: None,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: stale,
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "rejoining {} by external commit from GroupInfo at epoch {}; committing epoch {}",
