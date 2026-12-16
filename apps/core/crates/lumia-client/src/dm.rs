@@ -1102,6 +1102,12 @@ impl DmEngine {
                 self.own_event(channel_id, &ev, payload)?;
                 continue;
             }
+            if payload.kind == EncryptedKind::Application as i32
+                && self.store.has_decrypted_dm_row(channel_id, ev.seq)?
+            {
+                self.set_processed(channel_id, ev.seq)?;
+                continue;
+            }
             self.ensure_rosters(channel_id).await?;
             let mut result = self.process_one(&ev, payload)?;
             if matches!(result, Err(MlsError::FutureEpoch { .. })) {
