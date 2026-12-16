@@ -120,6 +120,8 @@ enum LogState {
 #[derive(Debug, Clone)]
 struct ChannelSync {
     cursor: u64,
+    /// Highest server head announced by a Nudge or HighWaterMark.
+    target: u64,
     state: LogState,
     /// Out-of-order events held until the gap below them is filled.
     buffer: BTreeMap<u64, Event>,
@@ -128,6 +130,8 @@ struct ChannelSync {
 #[derive(Debug, Clone)]
 struct AccountSync {
     cursor: u64,
+    /// Highest account head announced by a HighWaterMark.
+    target: u64,
     state: LogState,
     buffer: BTreeMap<u64, AccountEvent>,
 }
@@ -168,6 +172,7 @@ impl Session {
                     id,
                     ChannelSync {
                         cursor,
+                        target: 0,
                         state: LogState::Pending,
                         buffer: BTreeMap::new(),
                     },
@@ -183,6 +188,7 @@ impl Session {
             channels,
             account: AccountSync {
                 cursor: cursors.account,
+                target: 0,
                 state: LogState::Pending,
                 buffer: BTreeMap::new(),
             },
@@ -210,6 +216,7 @@ impl Session {
                 channel_id.clone(),
                 ChannelSync {
                     cursor,
+                    target: 0,
                     state: LogState::Pending,
                     buffer: BTreeMap::new(),
                 },
@@ -334,6 +341,8 @@ impl Session {
         }
         if progressed {
             effects.extend(self.refetch_gap(channel_id));
+        } else if let Some(sync) = self.channels.get_mut(channel_id) {
+            sync.target = 0;
         }
         effects
     }
@@ -347,7 +356,11 @@ impl Session {
         for event in events {
             effects.extend(self.on_account_event(event));
         }
-        if progressed && !self.account.buffer.is_empty() && self.account.state == LogState::Live {
+        if !progressed {
+            self.account.target = 0;
+        } else if self.account.state == LogState::Live
+            && (!self.account.buffer.is_empty() || self.account.cursor < self.account.target)
+        {
             self.account.state = LogState::Fetching;
             effects.push(Effect::FetchAccount {
                 after: self.account.cursor,
@@ -356,21 +369,31 @@ impl Session {
         effects
     }
 
-    // Buffered events still sit beyond a gap after a page: fetch the next one.
+    // Buffered events or an announced head still sit beyond the cursor after a
+    // page: fetch the next one.
     fn refetch_gap(&mut self, channel_id: &[u8]) -> Vec<Effect> {
         let Some(sync) = self.channels.get_mut(channel_id) else {
             return Vec::new();
         };
-        match sync.buffer.keys().next().copied() {
-            Some(first) if sync.state == LogState::Live => {
-                sync.state = LogState::Fetching;
-                vec![Effect::Fetch {
-                    channel_id: channel_id.to_vec(),
-                    after: sync.cursor,
-                    before: first,
-                }]
-            }
-            _ => Vec::new(),
+        if sync.state != LogState::Live {
+            return Vec::new();
+        }
+        if let Some(first) = sync.buffer.keys().next().copied() {
+            sync.state = LogState::Fetching;
+            vec![Effect::Fetch {
+                channel_id: channel_id.to_vec(),
+                after: sync.cursor,
+                before: first,
+            }]
+        } else if sync.cursor < sync.target {
+            sync.state = LogState::Fetching;
+            vec![Effect::Fetch {
+                channel_id: channel_id.to_vec(),
+                after: sync.cursor,
+                before: 0,
+            }]
+        } else {
+            Vec::new()
         }
     }
 
@@ -412,10 +435,12 @@ impl Session {
             self.stored_generation = Some(welcome.recovery_generation);
             for sync in self.channels.values_mut() {
                 sync.cursor = 0;
+                sync.target = 0;
                 sync.buffer.clear();
                 sync.state = LogState::Pending;
             }
             self.account.cursor = 0;
+            self.account.target = 0;
             self.account.buffer.clear();
         }
 
@@ -557,14 +582,22 @@ impl Session {
                 events: applied,
             });
         }
-        // Anything still buffered sits beyond a gap.
-        if let Some(&first) = sync.buffer.keys().next() {
-            if sync.state != LogState::Fetching {
+        // Anything still buffered, or an announced head beyond the snapshot,
+        // sits beyond a gap.
+        if sync.state != LogState::Fetching {
+            if let Some(&first) = sync.buffer.keys().next() {
                 sync.state = LogState::Fetching;
                 effects.push(Effect::Fetch {
                     channel_id: id.clone(),
                     after: sync.cursor,
                     before: first,
+                });
+            } else if sync.cursor < sync.target {
+                sync.state = LogState::Fetching;
+                effects.push(Effect::Fetch {
+                    channel_id: id.clone(),
+                    after: sync.cursor,
+                    before: 0,
                 });
             }
         }
@@ -577,6 +610,9 @@ impl Session {
             let Some(sync) = self.channels.get_mut(&head.log_id) else {
                 continue;
             };
+            if sync.state != LogState::Pending {
+                sync.target = sync.target.max(head.seq);
+            }
             if head.seq > sync.cursor && sync.state == LogState::Live {
                 sync.state = LogState::Fetching;
                 effects.push(Effect::Fetch {
@@ -587,6 +623,9 @@ impl Session {
             }
         }
         if let Some(head) = account_head {
+            if self.account.state != LogState::Pending {
+                self.account.target = self.account.target.max(head);
+            }
             if head > self.account.cursor && self.account.state == LogState::Live {
                 self.account.state = LogState::Fetching;
                 effects.push(Effect::FetchAccount {
@@ -636,7 +675,9 @@ impl Session {
         if !applied.is_empty() {
             effects.push(Effect::ApplyAccount { events: applied });
         }
-        if !sync.buffer.is_empty() && sync.state != LogState::Fetching {
+        if (!sync.buffer.is_empty() || sync.cursor < sync.target)
+            && sync.state != LogState::Fetching
+        {
             sync.state = LogState::Fetching;
             effects.push(Effect::FetchAccount { after: sync.cursor });
         }
