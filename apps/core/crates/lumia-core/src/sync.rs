@@ -1126,6 +1126,115 @@ mod tests {
     }
 
     #[test]
+    fn nudge_and_hwm_paginate_until_announced_head() {
+        let mut s = live_session(0);
+        // Server nudges head = 5 (e.g. live gap > 1000 in production, paged at 200).
+        let effects = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::Nudge(Nudge {
+                heads: vec![Cursor {
+                    log_id: chan(),
+                    seq: 5,
+                }],
+            })),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::Fetch {
+                channel_id: chan(),
+                after: 0,
+                before: 0,
+            }]
+        );
+
+        // First page delivers 1..=2; session must keep fetching toward head 5.
+        let page1 = s.fetched(&chan(), vec![event(&chan(), 1), event(&chan(), 2)]);
+        assert_eq!(applied(&page1), vec![1, 2]);
+        assert!(
+            page1.iter().any(|e| matches!(
+                e,
+                Effect::Fetch {
+                    channel_id,
+                    after: 2,
+                    before: 0,
+                } if *channel_id == chan()
+            )),
+            "expected follow-up fetch after partial nudge page, got {page1:?}"
+        );
+
+        // Second page delivers 3..=4; session must fetch 5.
+        let page2 = s.fetched(&chan(), vec![event(&chan(), 3), event(&chan(), 4)]);
+        assert_eq!(applied(&page2), vec![3, 4]);
+        assert!(page2.iter().any(|e| matches!(
+            e,
+            Effect::Fetch {
+                channel_id,
+                after: 4,
+                before: 0,
+            } if *channel_id == chan()
+        )));
+
+        // Final page reaches 5; no more fetches.
+        let page3 = s.fetched(&chan(), vec![event(&chan(), 5)]);
+        assert_eq!(applied(&page3), vec![5]);
+        assert!(!page3.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        assert_eq!(s.cursor(&chan()), Some(5));
+
+        // HighWaterMark on the account log also paginates until account_log_seq.
+        let hwm = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::HighWaterMark(HighWaterMarkResponse {
+                heads: vec![],
+                account_log_seq: 4,
+            })),
+        });
+        assert_eq!(hwm, vec![Effect::FetchAccount { after: 0 }]);
+
+        let acct1 = s.account_fetched(vec![
+            AccountEvent {
+                seq: 1,
+                ..Default::default()
+            },
+            AccountEvent {
+                seq: 2,
+                ..Default::default()
+            },
+        ]);
+        assert!(
+            acct1.contains(&Effect::FetchAccount { after: 2 }),
+            "expected follow-up account fetch, got {acct1:?}"
+        );
+        let acct2 = s.account_fetched(vec![
+            AccountEvent {
+                seq: 3,
+                ..Default::default()
+            },
+            AccountEvent {
+                seq: 4,
+                ..Default::default()
+            },
+        ]);
+        assert!(!acct2
+            .iter()
+            .any(|e| matches!(e, Effect::FetchAccount { .. })));
+        assert_eq!(s.account_cursor(), 4);
+    }
+
+    #[test]
+    fn empty_page_stops_head_pagination() {
+        let mut s = live_session(0);
+        let _ = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::Nudge(Nudge {
+                heads: vec![Cursor {
+                    log_id: chan(),
+                    seq: 5,
+                }],
+            })),
+        });
+        // An empty page stops fetching even though cursor < announced head.
+        let empty = s.fetched(&chan(), vec![]);
+        assert!(!empty.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+    }
+
+    #[test]
     fn frames_round_trip_through_the_codec() {
         let f = frame(client_frame::Frame::Heartbeat(crate::proto::Heartbeat {
             nonce: 5,
