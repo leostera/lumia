@@ -464,4 +464,98 @@ mod tests {
         let m = p.message(&[1; 16]).unwrap();
         assert!(m.attachments.is_empty() && m.cards.is_empty());
     }
+
+    #[test]
+    fn a_quote_of_an_already_deleted_message_drops_its_text() {
+        use crate::proto::DmQuote;
+        let a = vec![1; 32];
+        let b = vec![2; 32];
+        let dev = vec![9; 16];
+        let mut p = Projection::default();
+        p.apply(1, &a, &dev, &send(1, "secret"));
+        p.apply(
+            2,
+            &a,
+            &dev,
+            &op(dm_operation::Op::Delete(DmDelete {
+                message_id: vec![1; 16],
+            })),
+        );
+        // Concurrent quote from b ordered after a's delete.
+        let mut reply = send(2, "quoting secret");
+        if let Some(dm_operation::Op::Send(s)) = reply.op.as_mut() {
+            s.quote = Some(DmQuote {
+                message_id: vec![1; 16],
+                text: "secret".into(),
+            });
+        }
+        p.apply(3, &b, &dev, &reply);
+        let quote = p.message(&[2; 16]).unwrap().quote.clone().unwrap();
+        assert!(quote.original_deleted);
+        assert!(quote.text.is_empty());
+    }
+
+    #[test]
+    fn delete_clears_mentions_and_reactions_and_ignores_later_pins_and_reactions() {
+        let a = vec![1; 32];
+        let b = vec![2; 32];
+        let dev = vec![9; 16];
+        let mut p = Projection::default();
+        let mut first = send(1, "hi @b");
+        if let Some(dm_operation::Op::Send(s)) = first.op.as_mut() {
+            s.mentions = vec![b.clone()];
+        }
+        p.apply(1, &a, &dev, &first);
+        p.apply(
+            2,
+            &b,
+            &dev,
+            &op(dm_operation::Op::React(DmReact {
+                message_id: vec![1; 16],
+                emoji: "👍".into(),
+                remove: false,
+            })),
+        );
+        p.apply(
+            3,
+            &a,
+            &dev,
+            &op(dm_operation::Op::Delete(DmDelete {
+                message_id: vec![1; 16],
+            })),
+        );
+        let m = p.message(&[1; 16]).unwrap();
+        assert!(m.deleted);
+        assert!(m.mentions.is_empty(), "deleted message kept mentions");
+        assert!(m.reactions.is_empty(), "deleted message kept reactions");
+
+        // Concurrent pin and reaction ordered after the delete.
+        p.apply(
+            4,
+            &b,
+            &dev,
+            &op(dm_operation::Op::Pin(DmPin {
+                message_id: vec![1; 16],
+                unpin: false,
+            })),
+        );
+        p.apply(
+            5,
+            &b,
+            &dev,
+            &op(dm_operation::Op::React(DmReact {
+                message_id: vec![1; 16],
+                emoji: "🎉".into(),
+                remove: false,
+            })),
+        );
+        assert!(
+            !p.pins.contains(&vec![1; 16]),
+            "deleted message was re-pinned"
+        );
+        assert!(
+            p.message(&[1; 16]).unwrap().reactions.is_empty(),
+            "deleted message accepted reaction after delete"
+        );
+    }
 }
