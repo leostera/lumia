@@ -1554,7 +1554,7 @@ fn materialize(tx: &rusqlite::Transaction<'_>, ev: &StoredEvent) -> Result<(), S
         }
         Some(event::Payload::MessageDeleted(deleted)) => {
             tx.execute(
-                "UPDATE messages SET body = '', deleted = 1, attachments = x'', cards = x'', emoji = x''
+                "UPDATE messages SET body = '', deleted = 1, mentions = '[]', attachments = x'', cards = x'', emoji = x''
                  WHERE message_id = ?1",
                 params![deleted.message_id],
             )
@@ -1606,7 +1606,14 @@ fn materialize(tx: &rusqlite::Transaction<'_>, ev: &StoredEvent) -> Result<(), S
                 params![event.channel_id, to_i64(purged.before_seq)],
             )?;
             tx.execute(
-                "UPDATE messages SET body = '', deleted = 1, attachments = x'', cards = x'', emoji = x''
+                "DELETE FROM reactions WHERE message_id IN (
+                     SELECT message_id FROM messages WHERE channel_id = ?1 AND seq < ?2
+                 )",
+                params![event.channel_id, to_i64(purged.before_seq)],
+            )
+            .map_err(backend)?;
+            tx.execute(
+                "UPDATE messages SET body = '', deleted = 1, mentions = '[]', attachments = x'', cards = x'', emoji = x''
                  WHERE channel_id = ?1 AND seq < ?2",
                 params![event.channel_id, to_i64(purged.before_seq)],
             )
