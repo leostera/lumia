@@ -102,10 +102,18 @@ impl Projection {
                         edited: false,
                         deleted: false,
                         reactions: BTreeMap::new(),
-                        quote: send.quote.as_ref().map(|q| DmQuoted {
-                            message_id: q.message_id.clone(),
-                            text: q.text.clone(),
-                            original_deleted: false,
+                        quote: send.quote.as_ref().map(|q| {
+                            let original_deleted =
+                                self.messages.get(&q.message_id).is_some_and(|m| m.deleted);
+                            DmQuoted {
+                                message_id: q.message_id.clone(),
+                                text: if original_deleted {
+                                    String::new()
+                                } else {
+                                    q.text.clone()
+                                },
+                                original_deleted,
+                            }
                         }),
                     },
                 );
@@ -131,6 +139,8 @@ impl Projection {
                         m.deleted = true;
                         m.attachments.clear();
                         m.cards.clear();
+                        m.mentions.clear();
+                        m.reactions.clear();
                         self.pins.remove(&delete.message_id);
                         true
                     }
@@ -151,7 +161,11 @@ impl Projection {
                 }
             }
             dm_operation::Op::React(react) => {
-                if let Some(m) = self.messages.get_mut(&react.message_id) {
+                if let Some(m) = self
+                    .messages
+                    .get_mut(&react.message_id)
+                    .filter(|m| !m.deleted)
+                {
                     let who = m.reactions.entry(react.emoji.clone()).or_default();
                     if react.remove {
                         who.remove(sender_identity);
@@ -164,10 +178,10 @@ impl Projection {
                 }
             }
             dm_operation::Op::Pin(pin) => {
-                if self.messages.contains_key(&pin.message_id) {
+                if let Some(m) = self.messages.get(&pin.message_id) {
                     if pin.unpin {
                         self.pins.remove(&pin.message_id);
-                    } else {
+                    } else if !m.deleted {
                         self.pins.insert(pin.message_id.clone());
                     }
                 }
